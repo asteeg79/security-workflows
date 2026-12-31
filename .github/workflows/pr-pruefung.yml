@@ -1,0 +1,284 @@
+# Übernommen aus flutlicht .github/workflows/security-pr-review.yml, angepasst: als
+# Reusable Workflow für alle Repos, auszuschließende Ordner als Eingabe, Python-Pakete
+# des Reviews mit Hashes direkt hier statt in einer Datei je Repo.
+name: Security-Review (PR)
+
+# Scanner zuerst, Claude danach.
+# - gitleaks prüft die Commits des PRs auf Secrets, Semgrep nur die geänderten
+#   Stellen (Baseline = Basis des PRs); beide lassen den Job bei einem Fund scheitern.
+# - Claude (anthropics/claude-code-security-review) kommentiert den PR mit Funden.
+#   Prüfanleitung: security/review-instructions.md im aufrufenden Repo. Nicht gegen
+#   Prompt Injection gehärtet, deshalb nur für PRs aus dem Repo selbst, nie aus Forks.
+# Renovate- und Dependabot-PRs bekommen nur die Scanner, kein Claude-Review.
+#
+# Aufruf aus einem Repo (Auslöser, paths-ignore und concurrency legt das Repo fest):
+#   jobs:
+#     review:
+#       if: github.event.pull_request.head.repo.full_name == github.repository
+#       uses: asteeg79/security-workflows/.github/workflows/pr-pruefung.yml@<commit>
+#       permissions:
+#         contents: read
+#         pull-requests: write
+#       with:
+#         ausschliessen: data,public
+#       secrets:
+#         ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+on:
+  workflow_call:
+    inputs:
+      ausschliessen:
+        description: Ordner, die Semgrep und Claude nicht prüfen, durch Kommas getrennt.
+        type: string
+        default: ""
+    secrets:
+      ANTHROPIC_API_KEY:
+        description: Ohne den Schlüssel laufen nur die Scanner.
+        required: false
+
+permissions:
+  contents: read
+
+env:
+  GITLEAKS_VERSION: "8.30.1"
+  GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+  SEMGREP_VERSION: "1.182.0"
+
+jobs:
+  # Scanner und Claude in einem Job: Jeder Job wird auf ganze Minuten aufgerundet, beide
+  # dauern meist unter einer Minute. Die Scanner laufen weiter, auch wenn sie etwas
+  # finden, damit das Claude-Review trotzdem kommt; der letzte Schritt lässt den Job
+  # dann scheitern.
+  review:
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      pull-requests: write
+    env:
+      BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      AUSSCHLIESSEN: ${{ inputs.ausschliessen }}
+      REVIEW_TOOL_SHA: 0c6a49f1fa56a1d472575da86a94dbc1edb78eda # anthropics/claude-code-security-review, main vom 11.02.2026
+      CLAUDE_CODE_VERSION: 2.1.311 # npm-Tag „stable“ am 04.11.2026, braucht Node 22+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - name: gitleaks (Commits des PRs)
+        id: gitleaks
+        continue-on-error: true
+        run: |
+          curl -sSfL --proto '=https' --tlsv1.2 -o "$RUNNER_TEMP/gitleaks.tgz" "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          echo "${GITLEAKS_SHA256}  $RUNNER_TEMP/gitleaks.tgz" | sha256sum -c -
+          tar xzf "$RUNNER_TEMP/gitleaks.tgz" -C "$RUNNER_TEMP" gitleaks
+          "$RUNNER_TEMP/gitleaks" git . --no-banner --redact --log-opts="${BASE_SHA}..${HEAD_SHA}"
+      - name: Semgrep (nur neue Funde, Schwere ERROR)
+        id: semgrep
+        continue-on-error: true
+        run: |
+          ausnahmen=()
+          IFS=, read -ra ordner <<< "$AUSSCHLIESSEN"
+          for o in "${ordner[@]}"; do
+            o="$(echo "$o" | xargs)"
+            [ -n "$o" ] && ausnahmen+=(--exclude "$o")
+          done
+          pipx install "semgrep==${SEMGREP_VERSION}"
+          semgrep scan --config p/default --metrics=off --disable-version-check \
+            --baseline-commit "$BASE_SHA" --severity ERROR --error "${ausnahmen[@]}"
+      - name: Ohne ANTHROPIC_API_KEY überspringen
+        id: key
+        if: github.actor != 'renovate[bot]' && github.actor != 'dependabot[bot]'
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          if [ -n "$ANTHROPIC_API_KEY" ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::Secret ANTHROPIC_API_KEY fehlt, Claude-Review übersprungen."
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        if: steps.key.outputs.present == 'true'
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 2
+      # Das Review läuft mit dem Code der Action anthropics/claude-code-security-review
+      # (fester Commit), aber nicht über die Action selbst: Sie richtet Node 18 ein, und
+      # Claude Code gibt es für Node 18 nur bis 2.1.197, das claude-opus-5-5 nicht kennt.
+      # Außerdem setzt sie die „schon gelaufen“-Marke vor dem Lauf, sucht die Prüfanleitung
+      # im eigenen Ordner statt im Repo und meldet Fehler nur als Warnung.
+      - name: Schon geprüft? (ein Review je PR, wie im Original)
+        if: steps.key.outputs.present == 'true'
+        id: marke
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .claude-review-marke
+          key: claude-review-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
+          restore-keys: claude-review-${{ github.event.pull_request.number }}-
+      - name: Entscheiden, ob das Review läuft
+        if: steps.key.outputs.present == 'true'
+        id: lauf
+        run: |
+          if [ -f .claude-review-marke/ok ]; then
+            echo "::notice::Claude-Review lief für diesen PR schon erfolgreich."
+          else
+            echo "review=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        if: steps.lauf.outputs.review == 'true'
+        with:
+          repository: anthropics/claude-code-security-review
+          ref: ${{ env.REVIEW_TOOL_SHA }}
+          path: .claude-review-tool
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        if: steps.lauf.outputs.review == 'true'
+        with:
+          python-version: "3.15"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        if: steps.lauf.outputs.review == 'true'
+        with:
+          node-version: 26
+      # Python-Pakete für das Review, fest mit Hashes. Quelle: claudecode/requirements.txt
+      # am Commit in REVIEW_TOOL_SHA, aufgelöst mit
+      #   uv pip compile <requirements.txt> --generate-hashes --python-version 3.13 --no-header
+      # und dann auf die Wheels für Linux x86_64 und Python 3.15 beschränkt (der Runner).
+      # Neu erzeugen, wenn sich REVIEW_TOOL_SHA oder die Python-Version ändert.
+      - name: Werkzeuge installieren
+        if: steps.lauf.outputs.review == 'true'
+        run: |
+          cat > "$RUNNER_TEMP/claude-review-requirements.txt" <<'PAKETE'
+          annotated-types==0.8.0 \
+              --hash=sha256:f072f4d804ea359e4eaf198b1af7a8b0943881a87f31bb764f8bf219bb9419e0
+          anthropic==2.4.0 \
+              --hash=sha256:db2e691364ae2e04083ed9b8deb49f1a6967e9f184f8cbb5afcb3bcda8ab0532
+          anyio==4.16.0 \
+              --hash=sha256:c66ae634e0b8228396b801741beb3294326d4b6102f7bba4041c0dfb58c29026
+          certifi==2026.10.23 \
+              --hash=sha256:e9b54de76e530bb6cf0ccd036787103acb58fd42ba930ea8bf948ddbaa2f61d1
+          cffi==2.1.1 \
+              --hash=sha256:aeae0e330c9f6acd681f647d46cefd30c29f93e3392882e792e82080c9691399 \
+              --hash=sha256:363e05fa78e15116c3c32c210ee36884fd6b9afa6d440e47112c3bd511d64cb6
+          charset-normalizer==3.5.2 \
+              --hash=sha256:3df041de8887954562c9b261cba85ca0e9ded74048daf125f45edcfaa4832229 \
+              --hash=sha256:28b4f0d66fb834ff90f28209ac7bce77868c45d8c93e26f906709d9b7c2e1af9 \
+              --hash=sha256:1c50fe28bbc2ced33386f298650d91218076c05420e6cbd790b913adc41659e7 \
+              --hash=sha256:b6b751274acb69d77b3323d6b7dbaa3c7fdfc1eb829b7eb61d262f32e1af9685
+          cryptography==50.0.2 \
+              --hash=sha256:630ebfea3bf689d075f82316324ff7433dc447fe6bc1bfc76524b74b4a9567d2 \
+              --hash=sha256:4061c0079120205fb760c58acab6443e217307dcf05e3702cf970e0689972856 \
+              --hash=sha256:9dab55f57c74c3cad24c323bacbbd04be4705ba6eb0d92e920b1fc4837ed5079 \
+              --hash=sha256:f2f9bd7f90c64fe89253f0a2c05e3c4856072660429ce8831b4235bf29403a67 \
+              --hash=sha256:58a0c478eeca76fe5e07993c5a0703def34a6dc6a0cda4f5564639b33112ffe7 \
+              --hash=sha256:e105ab60406787da31fccc883fc0f733af1efd78f0136a4599692c4083a73d0c \
+              --hash=sha256:ee247f5c245c9a2fe7c8e2214e295918838e44e00a45a6718451e4004219e767 \
+              --hash=sha256:f21e8a22c8605750c7af886bab299a363721264061b4ac0a30efb73cfd58efc5 \
+              --hash=sha256:1981f1db4630889b9ef7803fadef12b056f428cb6b85c27ba57b774793b6093c
+          docstring-parser==0.18.0 \
+              --hash=sha256:b3fcbed555c47d8479be0796ef7e19c2670d428d72e96da63f3a40122860374b
+          h11==0.16.0 \
+              --hash=sha256:63cf8bbe7522de3bf65932fda1d9c2772064ffb3dae62d55932da54b31cb6c86
+          httpcore2==2.16.0 \
+              --hash=sha256:5c4358319f2602d984ad93182c9fee5160f22e9da7babdda870a5e7c4e2dc34f
+          httpx2==2.16.0 \
+              --hash=sha256:fd2c5d7909e8d86fe92d53020c310ca0e4e431b838c207c5754b9bbf0308d49a
+          idna==3.20 \
+              --hash=sha256:ab7ae7122974553370f0bdb919e1a960b2cd1bc1ef0276416d896db81c14582c
+          jiter==0.18.0 \
+              --hash=sha256:5db2cdae6a2f01e8f52ab2154886dcf5bb1844b4f31245440bf623ec91b65b08 \
+              --hash=sha256:b3c3318cc6ef857b6554b43479c30e8249fc143189d500d4137cde9c58412e6d
+          opentelemetry-api==1.45.2 \
+              --hash=sha256:2cbd737377e710ee740d261c94e93fa0f08e6d037c18f17513cc0a2d94479a34
+          pycparser==3.12 \
+              --hash=sha256:a076f3f489b39b43ed13563a1dafe42447445bec2e294154ec5c57fcdda4c85e
+          pydantic==2.14.2 \
+              --hash=sha256:7efbf7507b937931cd32a5755acb00ea1cf5ccb1d4e8067a5850d5069e382118
+          pydantic-core==2.50.2 \
+              --hash=sha256:5299296ff5cafcb69851fd652de8f9268a0bb036bcbedbfcaa94cf743baf3986 \
+              --hash=sha256:95838be125133fa314753f8cc5168f7c41e3a9dd5eef5383dbbbeed511bd4853
+          pygithub==2.10.0 \
+              --hash=sha256:192ada2a76e4afc7d6b37e500c9bfeba1731e6506697445a5ba1c4af8bf0b924
+          pyjwt==2.15.1 \
+              --hash=sha256:42d59d631f7768a1028a64c7ff581a9bf7519804daf91fc5b6c56e30eec5e193
+          pynacl==1.6.2 \
+              --hash=sha256:22de65bb9010a725b0dac248f353bb072969c94fa8d6b1f34b87d7953cf7bbe4 \
+              --hash=sha256:8a66d6fb6ae7661c58995f9c6435bda2b1e68b54b598a6a10247bfcdadac996c \
+              --hash=sha256:c8a231e36ec2cab018c4ad4358c386e36eede0319a0c41fed24f840b1dac59f6
+          requests==2.34.2 \
+              --hash=sha256:2a0d60c172f83ac6ab31e4554906c0f3b3588d37b5cb939b1c061f4907e278e0
+          sniffio==1.3.1 \
+              --hash=sha256:2f6da418d1f1e0fddd844478f41680e794e6051915791a034ff65e5f100525a2
+          truststore==0.10.5 \
+              --hash=sha256:9aaaedaefaf06d8b206278cf8b5012bc897f485a874503501e12d776df78951c
+          typing-extensions==4.16.0 \
+              --hash=sha256:481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8
+          typing-inspection==0.4.4 \
+              --hash=sha256:65b8397ba37ccbce054456aaccddfc91e6e3083c92824df348d96ca832f3f147
+          urllib3==2.8.0 \
+              --hash=sha256:0cf3cae568d36aa9576b28dfb35f11328f1cb974ca7647d9475ebb86c75ac6e3
+          PAKETE
+          pip install --only-binary :all: --require-hashes -r "$RUNNER_TEMP/claude-review-requirements.txt"
+          npm install -g --ignore-scripts "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}"
+          # Nur das eigene Install-Skript von Claude Code ausführen (richtet die
+          # mitgelieferte native Binärdatei ein), keine anderen Paket-Skripte.
+          node "$(npm root -g)/@anthropic-ai/claude-code/install.cjs"
+          claude --version
+      - name: Claude-Review
+        if: steps.lauf.outputs.review == 'true'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          ENABLE_CLAUDE_FILTERING: "true"
+          EXCLUDE_DIRECTORIES: ${{ inputs.ausschliessen }}
+          CUSTOM_SECURITY_SCAN_INSTRUCTIONS: ${{ github.workspace }}/security/review-instructions.md
+          CLAUDE_MODEL: claude-opus-5-5
+          CLAUDE_TIMEOUT: "20"
+          REPO_PATH: ${{ github.workspace }}
+        run: |
+          cd .claude-review-tool
+          export PYTHONPATH="$PWD"
+          status=0
+          python -u claudecode/github_action_audit.py > "$RUNNER_TEMP/review.json" 2> "$RUNNER_TEMP/review.log" || status=$?
+          cp "$RUNNER_TEMP/review.json" "$RUNNER_TEMP/review.log" "$GITHUB_WORKSPACE/" || true
+          if [ "$status" -ne 0 ] || jq -e '.error' "$RUNNER_TEMP/review.json" > /dev/null 2>&1; then
+            echo "::error::Claude-Review fehlgeschlagen: $(jq -r '.error // "unbekannt"' "$RUNNER_TEMP/review.json" 2>/dev/null | head -c 600)"
+            tail -n 40 "$RUNNER_TEMP/review.log"
+            exit 1
+          fi
+          jq '.findings // []' "$RUNNER_TEMP/review.json" > "$GITHUB_WORKSPACE/findings.json"
+          echo "Claude-Review: $(jq length "$GITHUB_WORKSPACE/findings.json") Funde"
+      - name: Funde als PR-Kommentar
+        if: steps.lauf.outputs.review == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node .claude-review-tool/scripts/comment-pr-findings.js
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always() && steps.lauf.outputs.review == 'true'
+        with:
+          name: claude-review
+          path: |
+            review.json
+            review.log
+            findings.json
+          retention-days: 14
+          if-no-files-found: ignore
+      - name: Marke setzen (erst nach erfolgreichem Review)
+        if: steps.lauf.outputs.review == 'true'
+        run: mkdir -p .claude-review-marke && date -u +%FT%TZ > .claude-review-marke/ok
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: steps.lauf.outputs.review == 'true'
+        with:
+          path: .claude-review-marke
+          key: claude-review-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
+      - name: Ergebnis der Scanner
+        if: always()
+        env:
+          GITLEAKS: ${{ steps.gitleaks.outcome }}
+          SEMGREP: ${{ steps.semgrep.outcome }}
+        run: |
+          echo "gitleaks: $GITLEAKS, Semgrep: $SEMGREP"
+          if [ "$GITLEAKS" = failure ] || [ "$SEMGREP" = failure ]; then
+            echo "::error::Scanner haben etwas gefunden (siehe Schritte gitleaks und Semgrep)."
+            exit 1
+          fi
